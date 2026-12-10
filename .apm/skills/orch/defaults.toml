@@ -1,0 +1,29 @@
+default_class = "implement"
+
+[executors.claude]
+command = ["claude"]
+limit = 2
+
+[executors.codex]
+command = ["codex", "--no-daemon"]
+limit = 2
+
+[classes.implement]
+intent = "Решить инженерную задачу, внести изменение в код или тесты"
+executor = "claude"
+args = ["--model", "haiku"]
+
+[classes.review]
+intent = "Независимо проверить изменение и сообщить о дефектах"
+executor = "claude"
+args = ["--model", "opus"]
+
+[classes.ops]
+intent = "Получить факты из среды, найти информацию, выполнить проверку или дождаться CI"
+executor = "codex"
+
+[presets.claude.auto]
+args = ["--permission-mode", "auto"]
+
+[presets.codex.plan]
+after_start = [{ send = "/plan", expect = '(?i)\bplan mode\s*\([^)]*tab[^)]*\)', output = "Plan mode" }]
