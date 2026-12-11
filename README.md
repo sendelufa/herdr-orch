@@ -8,7 +8,7 @@
 
 Отправьте агенту одно сообщение:
 
-> Установи Herdr Orch из https://github.com/sendelufa/herdr-orch в текущий проект для клиента, в котором мы работаем. Следуй разделу «Инструкция для агента» в README и проверь установку.
+> Установи https://github.com/sendelufa/herdr-orch в текущий проект для моего агента и проверь установку.
 
 ### Инструкция для агента
 
@@ -22,19 +22,34 @@
 В каталоге проекта выполните:
 
 ```sh
-apm install --target codex,claude 'sendelufa/herdr-orch#v0.3.0'
+apm install --target codex,claude 'sendelufa/herdr-orch#v0.4.0'
 ```
 
 Для одного клиента укажите `--target codex` или `--target claude`. Для установки в личный каталог добавьте `--global`. [Как установить Microsoft Agent Package Manager](https://microsoft.github.io/apm/getting-started/installation/).
 
+### Автоматическая установка в проекте
+
+Добавьте пакет в существующий `apm.yml` проекта. Сохраните имеющиеся зависимости и укажите нужные клиенты в `targets`.
+
+```yaml
+targets:
+  - codex
+  - claude
+dependencies:
+  apm:
+    - "sendelufa/herdr-orch#v0.4.0"
+```
+
+Запустите `apm install` и добавьте полученный `apm.lock.yaml` в Git. На чистом checkout команда `apm install --frozen` установит зафиксированные версии. В результате каждый выбранный клиент получит оба скилла — `orch` и `orch-setup`.
+
 ## Установка вручную
 
-Из каталога проекта скопируйте скилл из тега `v0.3.0`. Для Codex задайте `skills_dir=.agents/skills`, для Claude Code — `skills_dir=.claude/skills`. Для личной установки используйте соответственно `"$HOME/.agents/skills"` или `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"`.
+Из каталога проекта скопируйте скилл из тега `v0.4.0`. Для Codex задайте `skills_dir=.agents/skills`, для Claude Code — `skills_dir=.claude/skills`. Для личной установки используйте соответственно `"$HOME/.agents/skills"` или `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"`.
 
 ```sh
 skills_dir=.agents/skills
 checkout=$(mktemp -d)
-git clone --branch v0.3.0 --depth 1 https://github.com/sendelufa/herdr-orch.git "$checkout/herdr-orch" &&
+git clone --branch v0.4.0 --depth 1 https://github.com/sendelufa/herdr-orch.git "$checkout/herdr-orch" &&
   mkdir -p "$skills_dir" &&
   test ! -e "$skills_dir/orch" && test ! -L "$skills_dir/orch" &&
   test ! -e "$skills_dir/orch-setup" && test ! -L "$skills_dir/orch-setup" &&
@@ -107,7 +122,9 @@ preset = "plan"
 
 Пока исполнители работают, родитель выдаёт независимые задачи. Когда остаётся только ждать, он вызывает `hc wait --children any` для своих детей или `wait-slot` для занятого другим родителем исполнителя. После готового ответа `collect` сохраняет результат и закрывает терминал, освобождая слот.
 
-Для часто повторяющихся поручений можно добавить в класс строку `keywords = ["ревью", "code review", "проверь diff"]`. Тогда `dispatch ID` без указания класса ищет эти фразы в задании без учёта регистра. При совпадении одного класса запуск происходит сразу, при неоднозначности или отсутствии совпадений возвращается `choose_class` с описаниями для оркестратора. Явный `--class` или `--executor` всегда имеет приоритет. Существующий личный TOML продолжает работать без `keywords`.
+Для часто повторяющихся поручений можно задать классу `keywords = ["ревью", "code review", "проверь diff"]`. Команда `dispatch ID` без класса запускает исполнителя, если поручение начинается с настроенной фразы и совпадает только один класс. Иначе диспетчер возвращает `choose_class` с описаниями классов. Например, для проверки статуса pipeline подходит `--class ops`, для исправления обработчика этого статуса — `--class implement`. Явный выбор класса или исполнителя работает также с конфигурацией без `keywords`.
+
+После прерванного запуска повторите выдачу с исходными ID и текстом задания. Если подтверждено, что первый вызов закончился до старта задачи, добавьте `--retry-unstarted`. Диспетчер повторно сверит терминалы и вернёт адрес уже существующего исполнителя, если он появился. [Восстановление запуска](.apm/skills/orch/references/lifecycle.md).
 
 Идентификаторы исполнителей задаются в личном TOML. Чтобы добавить свой интерактивный CLI, создайте секцию `[executors.<id>]` с его `command` и `limit`, затем укажите этот ID в `classes.<класс>.executor`. Для разового запуска штатного профиля исполнителя используйте `dispatch ID --executor <id>`. По умолчанию текст поручения идёт последним аргументом команды. Если CLI принимает его через отдельный флаг, укажите, например, `prompt_args = ["--prompt", "{task}"]` в секции исполнителя. Для пресета с интерактивной подготовкой задание передаётся через `hc send` после подтверждения режима.
 

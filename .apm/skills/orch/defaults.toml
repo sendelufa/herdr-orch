@@ -21,7 +21,7 @@ executor = "claude"
 args = ["--model", "opus"]
 
 [classes.ops]
-keywords = ["pipeline", "пайплайн", "собери логи"]
+keywords = ["проверь pipeline", "проверь пайплайн", "дождись pipeline", "собери логи"]
 intent = "Получить факты из среды, найти информацию, выполнить проверку или дождаться CI"
 executor = "codex"
 

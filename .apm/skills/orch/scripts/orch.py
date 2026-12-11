@@ -276,10 +276,13 @@ def start(args, c, directory, parent):
         folded = body.casefold()
         matches = [k for k, v in c["classes"].items()
                    if any(term.casefold() in folded for term in v.get("keywords", []))]
-        if len(matches) != 1:
-            choices = matches or c["classes"].keys()
-            return {"phase": "choose_class", "routes": {k: c["classes"][k]["intent"] for k in choices}}
-        route_name = matches[0]
+        # A topic in the middle of a task may describe the code to change.
+        # Only a leading routing phrase can select an executor automatically.
+        if len(matches) == 1 and any(re.match(re.escape(term.casefold()) + r"(?!\w)", folded)
+                                     for term in c["classes"][matches[0]]["keywords"]):
+            route_name = matches[0]
+        else:
+            return {"phase": "choose_class", "routes": {k: v["intent"] for k, v in c["classes"].items()}}
     if explicit:
         if explicit not in c["executors"]:
             raise ValueError(f"Unknown executor {explicit}. Configured: {', '.join(c['executors'])}")
@@ -312,14 +315,25 @@ def start(args, c, directory, parent):
             return summary(snapshot)
     with locked(path):
         record = read_record(path)
+        retry_unstarted = getattr(args, "retry_unstarted", False)
+        if retry_unstarted and not record:
+            raise ValueError("No previous launch for this task ID under this parent")
+        if record and signature != record["signature"]:
+            raise ValueError("Task ID already used with a different assignment")
+        if record.get("phase") == "launching":
+            matches = [t["address"] for t in records(task=task, all_states=True) if t.get("parent") == parent]
+            if len(matches) == 1:
+                record.update(terminal=matches[0], phase="inspect")
+                write_json(path, record)
+                return summary(record)
+            if matches:
+                return {**summary(record), "reason": f"Multiple matching terminals: {', '.join(matches)}. Check delivery before continuing."}
+            if not retry_unstarted:
+                return {**summary(record), "reason": "No matching terminal. If the original run ended without starting the task, repeat with --retry-unstarted."}
+            # The caller confirmed the first run never started the task. The
+            # check above includes finished children and runs under the task lock.
+            record = {}
         if record:
-            if signature != record["signature"]:
-                raise ValueError("Task ID already used with a different assignment")
-            if record["phase"] == "launching":
-                matches = [t for t in records(task=task, all_states=True) if t.get("parent") == parent]
-                if len(matches) == 1:
-                    record.update(terminal=matches[0]["address"], phase="inspect")
-                    write_json(path, record)
             if record["phase"] not in ("blocked_setup", "preparing"):
                 return summary(record)
             terminal = record["terminal"]
@@ -475,6 +489,8 @@ def main():
         target.add_argument("--class", dest="route")
         target.add_argument("--executor")
         launch.add_argument("--preset")
+        launch.add_argument("--retry-unstarted", action="store_true",
+                            help="Retry an interrupted launch after confirming the original run ended without starting the task")
         launch.add_argument("--cwd", default=os.getcwd())
     ready = sub.add_parser("ready", help="Join or resume a dispatched agent's preparation")
     ready.add_argument("task")

@@ -1,6 +1,8 @@
 import os
 import sys
 import unittest
+from argparse import Namespace
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -34,6 +36,77 @@ class LifecycleTests(unittest.TestCase):
         self.directory = Path(self.temp.name)
         self.args = argparse.Namespace(task='ci', report=False, incomplete=False)
         self.config = orch.config(ROOT / '.apm/skills/orch/defaults.toml')
+
+    def dispatch(self, task, body, route=None, retry_unstarted=False):
+        args = Namespace(action="dispatch", task=task, cwd=str(self.directory), route=route,
+                         preset=None, retry_unstarted=retry_unstarted)
+        with patch.object(orch.sys, "stdin", StringIO(body)):
+            return orch.start(args, self.config, self.directory, "t1")
+
+    def interrupt_launch(self):
+        with (patch.object(orch, "available", return_value={"codex": True}),
+              patch.object(orch, "hc", side_effect=InterruptedError),
+              self.assertRaises(InterruptedError)):
+            self.dispatch("ci", "Check CI", "ops")
+        self.assertEqual(orch.read_record(self.directory / "ci.json")["phase"], "launching")
+
+    def test_confirmed_absent_launch_retries_once_under_original_id(self):
+        self.interrupt_launch()
+        foreign = {"parent": "t9", "address": "t8"}
+        with (patch.object(orch, "records", return_value=[foreign]) as lookup,
+              patch.object(orch, "available", return_value={"codex": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core):
+            unresolved = self.dispatch("ci", "Check CI", "ops")
+            self.assertEqual(unresolved["phase"], "launching")
+            self.assertIn("--retry-unstarted", unresolved["reason"])
+            core.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "different assignment"):
+                self.dispatch("ci", "Other body", "ops", retry_unstarted=True)
+            recovered = self.dispatch("ci", "Check CI", "ops", retry_unstarted=True)
+            self.assertEqual((recovered["phase"], recovered["terminal"]), ("assigned", "t2"))
+            self.assertEqual(self.dispatch("ci", "Check CI", "ops", retry_unstarted=True), recovered)
+            core.assert_called_once()
+            self.assertEqual(lookup.call_count, 2)
+            lookup.assert_called_with(task="ci", all_states=True)
+
+    def test_late_multiple_or_unreadable_matches_prevent_relaunch(self):
+        with patch.object(orch, "hc") as core, self.assertRaisesRegex(ValueError, "No previous launch"):
+            self.dispatch("typo", "Check CI", "ops", retry_unstarted=True)
+        core.assert_not_called()
+        self.interrupt_launch()
+        terminal = {"parent": "t1", "address": "t2", "state": "finished"}
+        with (patch.object(orch, "records", side_effect=[
+                  OSError("Core unavailable"), [terminal, dict(terminal, address="t3")], [terminal]]),
+              patch.object(orch, "hc") as core):
+            with self.assertRaisesRegex(OSError, "Core unavailable"):
+                self.dispatch("ci", "Check CI", "ops", retry_unstarted=True)
+            ambiguous = self.dispatch("ci", "Check CI", "ops", retry_unstarted=True)
+            self.assertIn("t3", ambiguous["reason"])
+            found = self.dispatch("ci", "Check CI", "ops", retry_unstarted=True)
+            self.assertEqual((found["phase"], found["terminal"]), ("inspect", "t2"))
+            core.assert_not_called()
+
+    def test_topic_mention_is_not_an_instruction_to_launch_ops(self):
+        body = "Исправь расчёт статуса pipeline в обработчике. Верни патч и результат теста."
+        with (patch.object(orch, "available", return_value={"claude": True, "codex": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core):
+            for keywords in (self.config["classes"]["ops"]["keywords"], ["pipeline"]):
+                self.config["classes"]["ops"]["keywords"] = keywords
+                result = self.dispatch("change", body)
+                self.assertEqual(result["phase"], "choose_class")
+                self.assertIn("implement", result["routes"])
+                core.assert_not_called()
+            incidental = self.dispatch("change", "Поправь отображение меток «ревью» и «pipeline» в редакторе.")
+            self.assertIn("implement", incidental["routes"])
+            core.assert_not_called()
+            self.assertEqual(self.dispatch("change", body, "implement")["executor"], "claude")
+            self.assertIn("orch.class=implement", core.call_args.args)
+
+    def test_action_at_start_can_route_pipeline_check(self):
+        with (patch.object(orch, "available", return_value={"codex": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core):
+            self.assertEqual(self.dispatch("ci", "Проверь pipeline текущего коммита")["executor"], "codex")
+            self.assertIn("orch.class=ops", core.call_args.args)
 
     def test_idle_without_new_turn_preserves_agent(self):
         path = self.directory / 'ci.json'
@@ -152,7 +225,7 @@ class LifecycleTests(unittest.TestCase):
               patch.object(orch, "hc", return_value={"address": "t2"}) as core):
             self.assertEqual(orch.start(args, self.config, self.directory, "t1")["phase"], "assigned")
             self.assertIn("orch.class=custom_check", core.call_args.args)
-        for text in ("Read this", "code review and pipeline"):
+        for text in ("Read this", "code review and собери логи"):
             with patch.object(orch.sys, "stdin", io.StringIO(text)), patch.object(orch, "hc") as core:
                 self.assertEqual(orch.start(args, self.config, self.directory, "t1")["phase"], "choose_class")
                 core.assert_not_called()

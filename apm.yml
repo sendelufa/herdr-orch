@@ -1,5 +1,5 @@
 name: herdr-orch
-version: 0.3.0
+version: 0.4.0
 description: Route tasks to Codex and Claude Code workers in Herdr Desktop.
 author: sendelufa
 targets:
