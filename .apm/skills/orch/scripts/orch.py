@@ -126,14 +126,20 @@ def records(executor=None, task=None, all_states=False):
     return [t for t in hc(*args)["terminals"] if LOCAL.fullmatch(t["address"])]
 
 
-def available(c, directory):
+def probe_commands(commands):
+    probe = "import json,shutil,sys; print(json.dumps({s:bool(shutil.which(s)) for s in sys.argv[1:]}))"
+    return json.loads(hc("exec", "--", "python3", "-c", probe, *sorted(commands), raw=True))
+
+
+def available(c, directory, *, require=None):
     commands = {e["command"][0] for e in c["executors"].values()}
     key = hashlib.sha256(json.dumps(sorted(commands)).encode()).hexdigest()[:16]
     cache = directory / f".available-{key}.json"
     if cache.exists():
-        return json.loads(cache.read_text())
-    probe = "import json,shutil,sys; print(json.dumps({s:bool(shutil.which(s)) for s in sys.argv[1:]}))"
-    found = json.loads(hc("exec", "--", "python3", "-c", probe, *sorted(commands), raw=True))
+        cached = json.loads(cache.read_text())
+        if require is None or cached.get(require):
+            return cached
+    found = probe_commands(commands)
     write_json(cache, found)
     return found
 
@@ -320,7 +326,7 @@ def start(args, c, directory, parent):
             owned(terminal, parent, task)
             record["phase"] = "preparing"
         else:
-            if not available(c, directory)[command[0]]:
+            if not available(c, directory, require=command[0])[command[0]]:
                 raise ValueError(f"{command[0]} unavailable in Herdr Core PATH (run routes --refresh after installation)")
             record = dict(task=task, executor=executor, preset=preset, signature=signature, phase="launching")
             task_args = [prompt if arg == "{task}" else arg for arg in prompt_args]
@@ -496,7 +502,7 @@ def main():
             for file in directory.glob(".available-*.json"):
                 file.unlink(missing_ok=True)
         found = available(c, directory)
-        return {**({"phase": "configure"} if needs_setup else {}), "source": "user" if path == USER_CONFIG else "bundled",
+        return {**({"phase": "configure", "skill": "orch-setup"} if needs_setup else {}), "source": "user" if path == USER_CONFIG else "bundled",
                 "default": c["default_class"], "classes": c["classes"], "available": found}
     if args.action == "wait-slot":
         return wait_slot(args.executor, c["executors"][args.executor]["limit"])
