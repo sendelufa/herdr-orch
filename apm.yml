@@ -1,6 +1,6 @@
 name: herdr-orch
-version: 0.4.0
-description: Route tasks to Codex and Claude Code workers in Herdr Desktop.
+version: 0.5.0
+description: Let the agent coordinate interactive workers directly with Herdr Core.
 author: sendelufa
 targets:
   - codex
