@@ -22,19 +22,19 @@
 В каталоге проекта выполните:
 
 ```sh
-apm install --target codex,claude 'sendelufa/herdr-orch#v0.1.0'
+apm install --target codex,claude 'sendelufa/herdr-orch#v0.2.0'
 ```
 
 Для одного клиента укажите `--target codex` или `--target claude`. Для установки в личный каталог добавьте `--global`. [Как установить Microsoft Agent Package Manager](https://microsoft.github.io/apm/getting-started/installation/).
 
 ## Установка вручную
 
-Из каталога проекта скопируйте скилл из тега `v0.1.0`. Для Codex задайте `skills_dir=.agents/skills`, для Claude Code — `skills_dir=.claude/skills`. Для личной установки используйте соответственно `"$HOME/.agents/skills"` или `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"`.
+Из каталога проекта скопируйте скилл из тега `v0.2.0`. Для Codex задайте `skills_dir=.agents/skills`, для Claude Code — `skills_dir=.claude/skills`. Для личной установки используйте соответственно `"$HOME/.agents/skills"` или `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills"`.
 
 ```sh
 skills_dir=.agents/skills
 checkout=$(mktemp -d)
-git clone --branch v0.1.0 --depth 1 https://github.com/sendelufa/herdr-orch.git "$checkout/herdr-orch" &&
+git clone --branch v0.2.0 --depth 1 https://github.com/sendelufa/herdr-orch.git "$checkout/herdr-orch" &&
   mkdir -p "$skills_dir" &&
   mkdir "$skills_dir/orch" &&
   cp -R "$checkout/herdr-orch/.apm/skills/orch/." "$skills_dir/orch/"
@@ -95,6 +95,14 @@ preset = "plan"
 | Замечания по готовому diff | `review` | Claude Code · Opus |
 
 Класс определяет ожидаемый результат, а `limit` в секции исполнителя задаёт общую квоту. Например, при `[executors.codex]` с `limit = 2` одновременно могут работать один Codex с логами и один Codex с планом для другой задачи. Третий запуск Codex дождётся свободного места.
+
+## Быстрая выдача задачи
+
+Оркестратор выбирает класс по ожидаемому результату и одним вызовом `dispatch ID --class КЛАСС` создаёт дочерний терминал через `hc run --bg --parent`. Обычное задание передаётся при запуске. Desktop сам показывает терминал в Helpers. Для пресета с `after_start` диспетчер сразу возвращает ID со статусом `preparing`, подтверждает режим и передаёт задание в фоне. `ready ID` возвращает итог подготовки. Для синхронного сценария остаётся `start`.
+
+Для часто повторяющихся поручений можно добавить в класс строку `keywords = ["ревью", "code review", "проверь diff"]`. Тогда `dispatch ID` без указания класса ищет эти фразы в задании без учёта регистра. При совпадении одного класса запуск происходит сразу, при неоднозначности или отсутствии совпадений возвращается `choose_class` с описаниями для оркестратора. Явный `--class` или `--executor` всегда имеет приоритет. Существующий личный TOML продолжает работать без `keywords`.
+
+Идентификаторы исполнителей задаются в личном TOML. Чтобы добавить свой интерактивный CLI, создайте секцию `[executors.<id>]` с его `command` и `limit`, затем укажите этот ID в `classes.<класс>.executor`. Для разового запуска штатного профиля исполнителя используйте `dispatch ID --executor <id>`. По умолчанию текст поручения идёт последним аргументом команды. Если CLI принимает его через отдельный флаг, укажите, например, `prompt_args = ["--prompt", "{task}"]` в секции исполнителя. Для пресета с интерактивной подготовкой задание передаётся через `hc send` после подтверждения режима.
 
 ## Пример поручения
 

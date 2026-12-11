@@ -9,16 +9,19 @@ command = ["codex", "--no-daemon"]
 limit = 2
 
 [classes.implement]
+keywords = ["добавь тест", "исправь ошибку", "implement"]
 intent = "Решить инженерную задачу, внести изменение в код или тесты"
 executor = "claude"
 args = ["--model", "haiku"]
 
 [classes.review]
+keywords = ["ревью", "code review", "проверь diff"]
 intent = "Независимо проверить изменение и сообщить о дефектах"
 executor = "claude"
 args = ["--model", "opus"]
 
 [classes.ops]
+keywords = ["pipeline", "пайплайн", "собери логи"]
 intent = "Получить факты из среды, найти информацию, выполнить проверку или дождаться CI"
 executor = "codex"
 

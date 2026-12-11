@@ -88,10 +88,71 @@ class LifecycleTests(unittest.TestCase):
         import io
         from argparse import Namespace
         args=Namespace(route='review',preset=None,task='ci',cwd=str(self.directory))
-        with (patch.object(orch.sys,'stdin',io.StringIO('Review')),
-              patch.object(orch,'available',return_value={'claude':True}),
-              patch.object(orch,'records',return_value=[{'name':'orch-claude-1'},{'name':'orch-claude-2'}]),
-              patch.object(orch,'hc') as core):
-            result=orch.start(args,self.config,self.directory,'t1')
-            self.assertEqual(result,{'phase':'waiting','executor':'claude'})
-            core.assert_not_called()
+        import subprocess
+        import json
+        conflict = orch.CoreError(subprocess.CompletedProcess([], 1, stderr=json.dumps(
+            {"error": {"kind": "name_taken", "message": "occupied"}})))
+        occupied = {"state": "live", "labels": {"orch.managed": "1"}}
+        with (patch.object(orch.sys, "stdin", io.StringIO("Review")),
+              patch.object(orch, "available", return_value={"claude": True}),
+              patch.object(orch, "hc", side_effect=[conflict, occupied, conflict, occupied]) as core):
+            result = orch.start(args, self.config, self.directory, "t1")
+            self.assertEqual(result, {"phase": "waiting", "executor": "claude"})
+            for call in core.call_args_list[::2]:
+                self.assertIn("opus", call.args)
+            self.assertFalse((self.directory / "ci.json").exists())
+
+    def test_background_setup_is_joinable_and_delivers_once(self):
+        import argparse
+        import io
+        args = argparse.Namespace(action="dispatch", route="ops", preset="plan", task="ci", cwd=str(self.directory))
+        with (patch.object(orch.sys, "stdin", io.StringIO("read the logs")),
+              patch.object(orch, "available", return_value={"codex": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core,
+              patch.object(orch.subprocess, "Popen") as spawn,
+              patch.object(orch, "prepare", return_value=True) as prepare,
+              patch.object(orch, "send_ready", return_value={"turn": 0}) as send,
+              patch.object(orch, "owned")):
+            result = orch.start(args, self.config, self.directory, "t1")
+            self.assertEqual(result["phase"], "preparing")
+            self.assertEqual(result["terminal"], "t2")
+            self.assertNotIn("read the logs", " ".join(core.call_args.args))
+            prepare.assert_not_called()
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            self.assertEqual(orch.resume_setup("ci", self.directory, "t1")["phase"], "assigned")
+            self.assertEqual(orch.resume_setup("ci", self.directory, "t1")["phase"], "assigned")
+            prepare.assert_called_once()
+            send.assert_called_once()
+            self.assertIn("read the logs", send.call_args.args[1])
+            self.assertNotIn("setup", orch.read_record(self.directory / "ci.json"))
+
+    def test_custom_executor_uses_configured_prompt_flag(self):
+        import argparse
+        import io
+        self.config["executors"]["custom"] = {"command": ["custom"], "limit": 1,
+                                             "prompt_args": ["--prompt", "{task}"]}
+        args = argparse.Namespace(action="dispatch", executor="custom", route=None, preset=None,
+                                  task="ci", cwd=str(self.directory))
+        with (patch.object(orch.sys, "stdin", io.StringIO("inspect log")),
+              patch.object(orch, "available", return_value={"custom": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core):
+            self.assertEqual(orch.start(args, self.config, self.directory, "t1")["phase"], "assigned")
+            core.assert_called_once()
+            self.assertEqual(core.call_args.args[-3:-1], ("custom", "--prompt"))
+            self.assertIn("inspect log", core.call_args.args[-1])
+
+    def test_text_routing_uses_config_not_executor_names(self):
+        import argparse
+        import io
+        args = argparse.Namespace(action="dispatch", route=None, preset=None, task="ci", cwd=str(self.directory))
+        self.config["classes"]["custom_check"] = {
+            "intent": "Collect a diagnostic", "executor": "codex", "keywords": ["trace request"]}
+        with (patch.object(orch.sys, "stdin", io.StringIO("TRACE request 42")),
+              patch.object(orch, "available", return_value={"codex": True}),
+              patch.object(orch, "hc", return_value={"address": "t2"}) as core):
+            self.assertEqual(orch.start(args, self.config, self.directory, "t1")["phase"], "assigned")
+            self.assertIn("orch.class=custom_check", core.call_args.args)
+        for text in ("Read this", "code review and pipeline"):
+            with patch.object(orch.sys, "stdin", io.StringIO(text)), patch.object(orch, "hc") as core:
+                self.assertEqual(orch.start(args, self.config, self.directory, "t1")["phase"], "choose_class")
+                core.assert_not_called()

@@ -58,6 +58,9 @@ def config(path):
         for name, e in c["executors"].items():
             identifier(name)
             cmd = strings(e["command"], name)
+            prompt_args = strings(e.get("prompt_args", ["{task}"]), name)
+            if prompt_args.count("{task}") != 1:
+                raise ValueError(f"{name}.prompt_args must contain one {{task}} argument")
             limit = e["limit"]
             if not cmd or "/" in cmd[0] or type(limit) is not int or limit < 1 or len(f"orch-{name}-{limit}") > 32:
                 raise ValueError(f"Invalid command or slot limit: {name}")
@@ -81,6 +84,7 @@ def config(path):
             if executor not in c["executors"] or not isinstance(route["intent"], str):
                 raise ValueError(f"Invalid class: {name}")
             strings(route.get("args", []), name)
+            strings(route.get("keywords", []), name)
             if "preset" in route:
                 c["presets"][executor][route["preset"]]
         c["classes"][c["default_class"]]
@@ -217,15 +221,11 @@ def summary(record):
 
 def allocate(record, path, *, parent, limit, route_name, cwd, argv, prepare_first):
     executor = record["executor"]
-    active = records(executor)
-    used = {t["name"] for t in active if "name" in t}
-    if len(active) >= limit:
-        return {"phase": "waiting", "executor": executor}
+    # Core reserves a name atomically among live terminals on this machine.
+    # A list-before-run adds a round trip and can be stale by launch time.
     collisions = []
     for slot in range(1, limit + 1):
         name = f"orch-{executor}-{slot}"
-        if name in used:
-            continue
         write_json(path, record)
         opts = ["run", "--json", "--bg", "--parent", parent, "--cwd", cwd, "--name", name]
         for label in (LABEL, f"orch.executor={executor}", f"orch.class={route_name}", f"orch.task={record['task']}"):
@@ -259,25 +259,51 @@ def allocate(record, path, *, parent, limit, route_name, cwd, argv, prepare_firs
 
 
 def start(args, c, directory, parent):
+    task = identifier(args.task)
+    body = sys.stdin.read().strip()
+    if not body:
+        raise ValueError("Supply the task on stdin")
+    explicit = getattr(args, "executor", None)
+    fast = getattr(args, "action", "start") == "dispatch"
     route_name = args.route or c["default_class"]
-    route = c["classes"][route_name]
-    executor = route["executor"]
+    if fast and not explicit and not args.route:
+        folded = body.casefold()
+        matches = [k for k, v in c["classes"].items()
+                   if any(term.casefold() in folded for term in v.get("keywords", []))]
+        if len(matches) != 1:
+            choices = matches or c["classes"].keys()
+            return {"phase": "choose_class", "routes": {k: c["classes"][k]["intent"] for k in choices}}
+        route_name = matches[0]
+    if explicit:
+        if explicit not in c["executors"]:
+            raise ValueError(f"Unknown executor {explicit}. Configured: {', '.join(c['executors'])}")
+        route_name, route, executor = "direct", {}, explicit
+    else:
+        if route_name not in c["classes"]:
+            choices = {k: v["intent"] for k, v in c["classes"].items()}
+            raise ValueError(f"Unknown class {route_name}. Routes: {json.dumps(choices, ensure_ascii=False)}")
+        route = c["classes"][route_name]
+        executor = route["executor"]
     e = c["executors"][executor]
     preset = args.preset or route.get("preset")
     profile = c["presets"][executor][preset] if preset else {}
     command = e["command"] + route.get("args", []) + profile.get("args", [])
     steps = profile.get("after_start", [])
-    task = identifier(args.task)
-    body = sys.stdin.read().strip()
-    if not body:
-        raise ValueError("Supply the task on stdin")
     prompt = (body + f"\nParent Herdr terminal: {parent}. Task ID: {task}. "
               "Report the final result and evidence to the parent via hc send if available, "
               "and include the result in your final answer. Delegate only if explicitly assigned the orchestrator role.")
     path = directory / f"{task}.json"
     cwd = str(Path(args.cwd).resolve())
+    prompt_args = e.get("prompt_args", ["{task}"])
     assignment = [command, steps, cwd, prompt, executor, route_name]
+    if prompt_args != ["{task}"] and not steps:
+        assignment.append(prompt_args)
     signature = hashlib.sha256(json.dumps(assignment).encode()).hexdigest()
+    if fast:
+        # A concurrent feeder may hold the task lock while the TUI settles.
+        snapshot = read_record(path)
+        if snapshot.get("signature") == signature and snapshot.get("phase") in ("preparing", "sending"):
+            return summary(snapshot)
     with locked(path):
         record = read_record(path)
         if record:
@@ -297,33 +323,71 @@ def start(args, c, directory, parent):
             if not available(c, directory)[command[0]]:
                 raise ValueError(f"{command[0]} unavailable in Herdr Core PATH (run routes --refresh after installation)")
             record = dict(task=task, executor=executor, preset=preset, signature=signature, phase="launching")
+            task_args = [prompt if arg == "{task}" else arg for arg in prompt_args]
+            if steps:
+                record["setup"] = {"steps": steps, "prompt": prompt}
             launch = allocate(record, path, parent=parent, limit=e["limit"], route_name=route_name,
-                              cwd=cwd, argv=command if steps else [*command, prompt], prepare_first=bool(steps))
+                              cwd=cwd, argv=command if steps else [*command, *task_args], prepare_first=bool(steps))
             if launch["phase"] != "preparing":
                 return launch
             terminal = record["terminal"]
-        if steps:
+        # Older synchronous journals can be resumed with the original start.
+        record["setup"] = {"steps": steps, "prompt": prompt}
+        write_json(path, record)
+        if fast:
+            # No inherited pipes: the caller gets the terminal ID immediately.
+            # ready can also finish a preparation if the host reaps this helper.
             try:
-                if not prepare(terminal, steps):
-                    record["phase"] = "blocked_setup"
-                else:
-                    record["phase"] = "sending"
-                    record["confirmed_modes"] = [step["expect"] for step in steps]
-                    write_json(path, record)
-                    sent = send_ready(terminal, prompt)
-                    record.update(phase="assigned", delivery=sent)
-            except ValueError as error:
-                record.update(phase="cleanup_setup", reason=str(error), screen=screen_text(terminal))
+                subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "ready", task],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as error:
+                record["reason"] = f"Run ready {task} to complete preparation: {error}"
                 write_json(path, record)
-                finish(terminal)
-                record["phase"] = "setup_failed"
-            except CoreError as error:
-                if status(hc("get", "--json", terminal)) == "blocked" and record["phase"] == "preparing":
-                    record["phase"] = "blocked_setup"
-                else:
-                    record.update(phase="inspect", reason=str(error))
-            write_json(path, record)
+            return summary(record)
+        return deliver_setup(path, record)
+
+
+def resume_setup(task, directory, parent):
+    path = directory / f"{identifier(task)}.json"
+    with locked(path):
+        record = read_record(path)
+        if not record:
+            raise ValueError("No such task")
+        if record["phase"] == "preparing" and "setup" in record:
+            owned(record["terminal"], parent, task)
+            return deliver_setup(path, record)
         return summary(record)
+
+
+def deliver_setup(path, record):
+    terminal = record["terminal"]
+    steps = record["setup"]["steps"]
+    prompt = record["setup"]["prompt"]
+    try:
+        if not prepare(terminal, steps):
+            record["phase"] = "blocked_setup"
+        else:
+            record["phase"] = "sending"
+            record["confirmed_modes"] = [step["expect"] for step in steps]
+            write_json(path, record)
+            sent = send_ready(terminal, prompt)
+            record.update(phase="assigned", delivery=sent)
+            record.pop("reason", None)
+    except ValueError as error:
+        record.update(phase="cleanup_setup", reason=str(error), screen=screen_text(terminal))
+        write_json(path, record)
+        finish(terminal)
+        record["phase"] = "setup_failed"
+    except CoreError as error:
+        if status(hc("get", "--json", terminal)) == "blocked" and record["phase"] == "preparing":
+            record["phase"] = "blocked_setup"
+        else:
+            record.update(phase="inspect", reason=str(error))
+    if record["phase"] not in ("blocked_setup", "preparing"):
+        record.pop("setup", None)
+    write_json(path, record)
+    return summary(record)
 
 
 def collect(args, directory, parent):
@@ -398,11 +462,16 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     routes = sub.add_parser("routes")
     routes.add_argument("--refresh", action="store_true")
-    launch = sub.add_parser("start")
-    launch.add_argument("task")
-    launch.add_argument("--class", dest="route")
-    launch.add_argument("--preset")
-    launch.add_argument("--cwd", default=os.getcwd())
+    for name in ("dispatch", "start"):
+        launch = sub.add_parser(name)
+        launch.add_argument("task")
+        target = launch.add_mutually_exclusive_group()
+        target.add_argument("--class", dest="route")
+        target.add_argument("--executor")
+        launch.add_argument("--preset")
+        launch.add_argument("--cwd", default=os.getcwd())
+    ready = sub.add_parser("ready", help="Join or resume a dispatched agent's preparation")
+    ready.add_argument("task")
     slots = sub.add_parser("wait-slot")
     slots.add_argument("executor")
     gather = sub.add_parser("collect")
@@ -415,16 +484,19 @@ def main():
     core = hc("server", "status")["core"]["id"]
     directory = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "herdr-orch" / core / parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if args.action == "ready":
+        return resume_setup(args.task, directory, parent)
     if args.action == "collect":
         return collect(args, directory, parent)
     path = USER_CONFIG if USER_CONFIG.exists() else DEFAULTS
     c = config(path)
-    if args.action == "routes":
-        if args.refresh:
+    needs_setup = args.action == "dispatch" and path == DEFAULTS and not args.executor
+    if args.action == "routes" or needs_setup:
+        if getattr(args, "refresh", False):
             for file in directory.glob(".available-*.json"):
                 file.unlink(missing_ok=True)
         found = available(c, directory)
-        return {"source": "user" if path == USER_CONFIG else "bundled",
+        return {**({"phase": "configure"} if needs_setup else {}), "source": "user" if path == USER_CONFIG else "bundled",
                 "default": c["default_class"], "classes": c["classes"], "available": found}
     if args.action == "wait-slot":
         return wait_slot(args.executor, c["executors"][args.executor]["limit"])
